@@ -19,3 +19,15 @@ npm-debug.log*
 .vscode/
 .DS_Store
 Thumbs.db
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Environment variables
+.env
+.env.*
+!.env.example
