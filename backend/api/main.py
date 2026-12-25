@@ -2,6 +2,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from backend.api.routes.actions import router as actions_router
 from backend.api.routes.health import router as health_router
 from backend.api.routes.sessions import router as sessions_router
 from backend.config.settings import settings
@@ -25,6 +26,7 @@ app.add_middleware(
 
 app.include_router(health_router, prefix=settings.api_v1_prefix)
 app.include_router(sessions_router, prefix=settings.api_v1_prefix)
+app.include_router(actions_router, prefix=settings.api_v1_prefix)
 
 
 @app.exception_handler(SessionNotFoundError)
