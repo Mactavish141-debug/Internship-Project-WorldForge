@@ -8,9 +8,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.api.main import app
+from backend.api.routes.actions import get_action_manager
 from backend.api.routes.sessions import get_session_manager
 from backend.api.routes.webrtc import get_webrtc_manager
 from backend.schemas.webrtc import WebRTCAnswerResponse
+from backend.services.action_manager import ActionManager
 from backend.services.session_manager import SessionManager
 from backend.services.webrtc_manager import (
     WebRTCConnectionAlreadyExistsError,
@@ -25,8 +27,23 @@ class FakeWebRTCManager:
         self.error = None
         self.calls = []
 
-    async def create_answer(self, session_id, offer_sdp):
-        self.calls.append((session_id, offer_sdp))
+    async def create_answer(
+        self,
+        session_id,
+        offer_sdp,
+        session_manager=None,
+        action_manager=None,
+    ):
+        """Record the signaling request and return a mock answer."""
+
+        self.calls.append(
+            (
+                session_id,
+                offer_sdp,
+                session_manager,
+                action_manager,
+            )
+        )
 
         if self.error is not None:
             raise self.error
@@ -40,13 +57,17 @@ class FakeWebRTCManager:
 
 @pytest.fixture
 def client() -> Iterator[tuple[TestClient, FakeWebRTCManager]]:
-    """Provide isolated session and WebRTC managers."""
+    """Provide isolated session, action, and WebRTC managers."""
 
     session_manager = SessionManager()
+    action_manager = ActionManager()
     fake_webrtc_manager = FakeWebRTCManager()
 
     app.dependency_overrides[get_session_manager] = (
         lambda: session_manager
+    )
+    app.dependency_overrides[get_action_manager] = (
+        lambda: action_manager
     )
     app.dependency_overrides[get_webrtc_manager] = (
         lambda: fake_webrtc_manager
@@ -57,6 +78,7 @@ def client() -> Iterator[tuple[TestClient, FakeWebRTCManager]]:
             yield test_client, fake_webrtc_manager
     finally:
         app.dependency_overrides.pop(get_session_manager, None)
+        app.dependency_overrides.pop(get_action_manager, None)
         app.dependency_overrides.pop(get_webrtc_manager, None)
 
 
@@ -119,6 +141,29 @@ def test_submit_valid_offer_returns_answer(client):
 
     assert len(manager.calls) == 1
     assert manager.calls[0][1] == "mock-offer-sdp"
+
+
+def test_offer_passes_shared_managers_to_webrtc_manager(client):
+    """Pass the shared session and action managers to WebRTC."""
+
+    test_client, manager = client
+
+    session_id = create_session(test_client)
+    start_session(test_client, session_id)
+
+    response = submit_offer(test_client, session_id)
+
+    assert response.status_code == 200, response.text
+
+    assert len(manager.calls) == 1
+
+    _, _, session_manager, action_manager = manager.calls[0]
+
+    assert session_manager is not None
+    assert isinstance(session_manager, SessionManager)
+
+    assert action_manager is not None
+    assert isinstance(action_manager, ActionManager)
 
 
 def test_offer_for_unknown_session_returns_not_found(client):

@@ -1,8 +1,10 @@
 
-"""WebRTC peer connection lifecycle management."""
+"""WebRTC peer connection and DataChannel lifecycle management."""
 
 import asyncio
+import json
 import logging
+from json import JSONDecodeError
 from uuid import UUID
 
 from aiortc import (
@@ -11,9 +13,25 @@ from aiortc import (
     RTCPeerConnection,
     RTCSessionDescription,
 )
+from pydantic import ValidationError
 
 from backend.config.settings import settings
-from backend.schemas.webrtc import WebRTCAnswerResponse
+from backend.schemas.session import SessionStatus
+from backend.schemas.webrtc import (
+    DataChannelActionAcknowledgement,
+    DataChannelActionMessage,
+    DataChannelErrorMessage,
+    WebRTCAnswerResponse,
+)
+from backend.services.action_manager import (
+    ActionManager,
+    ActionQueueFullError,
+)
+from backend.services.session_manager import (
+    SessionManager,
+    SessionNotFoundError,
+)
+from backend.services.video_track import WarehouseVideoTrack
 
 
 logger = logging.getLogger(__name__)
@@ -28,7 +46,7 @@ class WebRTCConnectionAlreadyExistsError(WebRTCConnectionError):
 
 
 class WebRTCManager:
-    """Manage WebRTC peer connections associated with simulation sessions."""
+    """Manage WebRTC peer connections and DataChannel communication."""
 
     def __init__(self) -> None:
         self._connections: dict[UUID, RTCPeerConnection] = {}
@@ -52,10 +70,21 @@ class WebRTCManager:
 
         return RTCConfiguration(iceServers=ice_servers)
 
+    @staticmethod
+    def _offer_requests_video(offer_sdp: str) -> bool:
+        """Check whether the SDP offer contains a video media section."""
+
+        return any(
+            line.strip().lower().startswith("m=video ")
+            for line in offer_sdp.splitlines()
+        )
+
     async def create_answer(
         self,
         session_id: UUID,
         offer_sdp: str,
+        session_manager: SessionManager | None = None,
+        action_manager: ActionManager | None = None,
     ) -> WebRTCAnswerResponse:
         """Accept an SDP offer and generate an SDP answer."""
 
@@ -100,12 +129,51 @@ class WebRTCManager:
                             )
                         )
 
+                @peer_connection.on("datachannel")
+                def on_datachannel(channel) -> None:
+                    """Register handlers for a frontend-created DataChannel."""
+
+                    logger.info(
+                        "DataChannel '%s' opened for session %s",
+                        channel.label,
+                        session_id,
+                    )
+
+                    @channel.on("message")
+                    def on_message(message) -> None:
+                        """Process an incoming action message."""
+
+                        self._handle_datachannel_message(
+                            channel=channel,
+                            message=message,
+                            session_id=session_id,
+                            session_manager=session_manager,
+                            action_manager=action_manager,
+                        )
+
+                    @channel.on("close")
+                    def on_channel_close() -> None:
+                        logger.info(
+                            "DataChannel closed for session %s",
+                            session_id,
+                        )
+
                 await peer_connection.setRemoteDescription(
                     RTCSessionDescription(
                         sdp=offer_sdp,
                         type="offer",
                     )
                 )
+
+                if self._offer_requests_video(offer_sdp):
+                    peer_connection.addTrack(
+                        WarehouseVideoTrack()
+                    )
+
+                    logger.info(
+                        "Warehouse video track attached for session %s",
+                        session_id,
+                    )
 
                 answer = await peer_connection.createAnswer()
 
@@ -145,6 +213,130 @@ class WebRTCManager:
                     "Failed to negotiate WebRTC connection."
                 ) from exc
 
+    def _send_datachannel_error(
+        self,
+        channel,
+        code: str,
+        message: str,
+    ) -> None:
+        """Send a structured error if the DataChannel is open."""
+
+        if channel.readyState != "open":
+            return
+
+        error = DataChannelErrorMessage(
+            code=code,
+            message=message,
+        )
+
+        channel.send(
+            error.model_dump_json()
+        )
+
+    def _handle_datachannel_message(
+        self,
+        channel,
+        message: str | bytes,
+        session_id: UUID,
+        session_manager: SessionManager | None,
+        action_manager: ActionManager | None,
+    ) -> None:
+        """Validate, enqueue, and acknowledge a frontend action."""
+
+        if channel.readyState != "open":
+            logger.warning(
+                "Received a message on a non-open DataChannel for %s",
+                session_id,
+            )
+            return
+
+        if session_manager is None or action_manager is None:
+            self._send_datachannel_error(
+                channel,
+                "SERVICE_UNAVAILABLE",
+                "Action processing services are not configured.",
+            )
+            return
+
+        if isinstance(message, bytes):
+            try:
+                message = message.decode("utf-8")
+            except UnicodeDecodeError:
+                self._send_datachannel_error(
+                    channel,
+                    "INVALID_MESSAGE",
+                    "The message must contain valid UTF-8 text.",
+                )
+                return
+
+        try:
+            payload = json.loads(message)
+        except (JSONDecodeError, TypeError):
+            self._send_datachannel_error(
+                channel,
+                "INVALID_JSON",
+                "The message must contain valid JSON.",
+            )
+            return
+
+        try:
+            action_message = DataChannelActionMessage.model_validate(
+                payload
+            )
+        except ValidationError:
+            self._send_datachannel_error(
+                channel,
+                "INVALID_ACTION",
+                "The action message has an invalid structure or action.",
+            )
+            return
+
+        try:
+            session = session_manager.get_session(session_id)
+        except SessionNotFoundError:
+            self._send_datachannel_error(
+                channel,
+                "SESSION_NOT_FOUND",
+                "The requested simulation session does not exist.",
+            )
+            return
+
+        if session.status is not SessionStatus.RUNNING:
+            self._send_datachannel_error(
+                channel,
+                "SESSION_NOT_RUNNING",
+                "Actions can only be submitted to running sessions.",
+            )
+            return
+
+        try:
+            action = action_manager.enqueue_action(
+                session_id,
+                action_message.request,
+            )
+        except ActionQueueFullError:
+            self._send_datachannel_error(
+                channel,
+                "QUEUE_FULL",
+                "The action queue is full. Try again later.",
+            )
+            return
+
+        acknowledgement = DataChannelActionAcknowledgement(
+            request_id=action.request_id,
+            action_type=action.action_type,
+        )
+
+        channel.send(
+            acknowledgement.model_dump_json()
+        )
+
+        logger.info(
+            "Accepted DataChannel action %s for session %s",
+            action.action_type.value,
+            session_id,
+        )
+
     async def _remove_connection_if_current(
         self,
         session_id: UUID,
@@ -163,7 +355,7 @@ class WebRTCManager:
             await expected_connection.close()
 
             logger.info(
-                "Removed WebRTC connection for session %s",
+                "Removed connection for session %s",
                 session_id,
             )
 

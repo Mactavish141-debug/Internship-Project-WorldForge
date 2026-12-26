@@ -30,12 +30,17 @@ class FakePeerConnection:
         self.closed = False
         self.fail_negotiation = fail_negotiation
         self.event_handlers = {}
+        self.added_tracks = []
 
     async def setRemoteDescription(self, description):
         if self.fail_negotiation:
             raise RuntimeError("Simulated SDP negotiation failure")
 
         self.remote_description = description
+
+    def addTrack(self, track):
+        """Record a track attached to the peer connection."""
+        self.added_tracks.append(track)
 
     async def createAnswer(self):
         return SimpleNamespace(
@@ -104,6 +109,74 @@ async def test_create_answer_success(peer_connections):
     assert connection.remote_description.type == "offer"
 
     assert manager.get_connection_state(session_id) == "new"
+
+
+@pytest.mark.anyio
+async def test_video_track_attached_when_offer_requests_video(
+    peer_connections,
+    monkeypatch,
+):
+    """Attach a warehouse video track when the SDP requests video."""
+
+    fake_track = object()
+
+    monkeypatch.setattr(
+        webrtc_module,
+        "WarehouseVideoTrack",
+        lambda: fake_track,
+    )
+
+    manager = WebRTCManager()
+    session_id = uuid4()
+
+    offer_sdp = (
+        "v=0\r\n"
+        "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n"
+    )
+
+    await manager.create_answer(
+        session_id=session_id,
+        offer_sdp=offer_sdp,
+    )
+
+    connection = peer_connections[0]
+
+    assert len(connection.added_tracks) == 1
+    assert connection.added_tracks[0] is fake_track
+
+
+@pytest.mark.anyio
+async def test_video_track_not_attached_without_video_offer(
+    peer_connections,
+    monkeypatch,
+):
+    """Do not attach a video track when the SDP has no video section."""
+
+    def unexpected_track_creation():
+        pytest.fail("Video track should not be created for this offer.")
+
+    monkeypatch.setattr(
+        webrtc_module,
+        "WarehouseVideoTrack",
+        unexpected_track_creation,
+    )
+
+    manager = WebRTCManager()
+    session_id = uuid4()
+
+    offer_sdp = (
+        "v=0\r\n"
+        "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n"
+    )
+
+    await manager.create_answer(
+        session_id=session_id,
+        offer_sdp=offer_sdp,
+    )
+
+    connection = peer_connections[0]
+
+    assert connection.added_tracks == []
 
 
 @pytest.mark.anyio

@@ -6,12 +6,14 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
 
+from backend.api.routes.actions import get_action_manager
 from backend.api.routes.sessions import get_session_manager
 from backend.schemas.session import SessionStatus
 from backend.schemas.webrtc import (
     WebRTCAnswerResponse,
     WebRTCOfferRequest,
 )
+from backend.services.action_manager import ActionManager
 from backend.services.session_manager import SessionManager
 from backend.services.webrtc_manager import (
     WebRTCConnectionAlreadyExistsError,
@@ -45,9 +47,10 @@ async def create_webrtc_offer(
     session_id: UUID,
     request: WebRTCOfferRequest,
     session_manager: SessionManager = Depends(get_session_manager),
+    action_manager: ActionManager = Depends(get_action_manager),
     manager: WebRTCManager = Depends(get_webrtc_manager),
 ) -> WebRTCAnswerResponse:
-    """Accept a frontend SDP offer and return a backend SDP answer."""
+    """Accept an SDP offer and return a backend SDP answer."""
 
     session = session_manager.get_session(session_id)
 
@@ -64,6 +67,8 @@ async def create_webrtc_offer(
         answer = await manager.create_answer(
             session_id=session_id,
             offer_sdp=request.sdp,
+            session_manager=session_manager,
+            action_manager=action_manager,
         )
 
         return answer
