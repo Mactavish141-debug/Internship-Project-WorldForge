@@ -31,3 +31,7 @@ __pycache__/
 .env
 .env.*
 !.env.example
+# SQLite database files
+*.db
+*.sqlite
+*.sqlite3
